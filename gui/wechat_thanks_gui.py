@@ -36,6 +36,8 @@ DEFAULT_CONFIG = {
     "api_key": "18596950010",
     "model": "zc",
     "mode": "auto",        # auto / cv / llm
+    "speed": "slow",       # slow / fast
+    "fast_tap_delay": 0.55,
     "dry_run": False,
     "tap_delay": 1.0,
     "idle_wait": 20,
@@ -45,6 +47,11 @@ MODE_LABELS = [
     ("auto", "自动（本地CV优先，识别不到时用大模型）"),
     ("cv", "仅本地 CV 识别"),
     ("llm", "仅大模型识别"),
+]
+
+SPEED_LABELS = [
+    ("slow", "稳健（现状：每点一次重截图确认）"),
+    ("fast", "快速（模板锁定+批量连点+等静止，约2.5倍速）"),
 ]
 
 
@@ -202,6 +209,56 @@ def find_pills(im, W, H):
             pills.append(dict(x=int(x), y=int(y), w=int(w), h=int(h), thanked=bool(thanked)))
     pills.sort(key=lambda p: p["y"])
     return pills
+
+
+def extract_templates(shot, W, H):
+    """从稳定截图裁出「谢谢」「已感谢」胶囊模板，供 OpenCV 模板匹配锁定按钮。"""
+    pills = find_pills(shot, W, H)
+    t1 = t2 = None
+    for p in pills:
+        crop = shot[p["y"]:p["y"] + p["h"], p["x"]:p["x"] + p["w"]].astype(np.uint8)
+        if not p["thanked"] and t1 is None:
+            t1 = crop
+        if p["thanked"] and t2 is None:
+            t2 = crop
+    return t1, t2
+
+
+def find_pills_tm(shot, templates, W, H, thresh=0.88):
+    """模板匹配锁定按钮（只在左侧按钮列区域搜索）。返回按 y 排序列表。"""
+    x0, x1 = int(0.10 * W), int(0.42 * W)
+    region = shot[:, x0:x1].astype(np.uint8)
+    found = []
+    for thanked, tpl in templates:
+        if tpl is None:
+            continue
+        if tpl.shape[0] >= region.shape[0] or tpl.shape[1] >= region.shape[1]:
+            continue
+        res = cv2.matchTemplate(region, tpl, cv2.TM_CCOEFF_NORMED)
+        ys, xs = np.where(res >= thresh)
+        if len(xs) == 0:
+            continue
+        scores = res[ys, xs]
+        for idx in np.argsort(-scores):
+            x, y, sc = int(xs[idx]), int(ys[idx]), float(scores[idx])
+            if any(abs(x - f["x"]) < 20 and abs(y - f["y"]) < 20 for f in found):
+                continue
+            found.append(dict(x=x + x0, y=y, w=int(tpl.shape[1]), h=int(tpl.shape[0]),
+                              thanked=bool(thanked), score=sc))
+    found.sort(key=lambda r: r["y"])
+    final = []
+    for r in found:
+        dup = None
+        for f in final:
+            if abs(r["y"] - f["y"]) < 30 and abs(r["x"] - f["x"]) < 30:
+                dup = f
+                break
+        if dup is None:
+            final.append(r)
+        elif r["score"] > dup["score"]:
+            dup.update(r)
+    final.sort(key=lambda r: r["y"])
+    return final
 
 
 def llm_find_thanks(im, cfg, log):
@@ -402,6 +459,10 @@ class Engine:
             self.log("演练结束（未点击、未滑动）")
             return
 
+        if cfg.get("speed", "slow") == "fast":
+            self._loop_fast(dev, W, H, cfg)
+            return
+
         def swipe_up():
             dev.swipe(W // 2, int(0.70 * H), W // 2, int(0.44 * H), 900)
 
@@ -554,6 +615,212 @@ class Engine:
         self.log("已停止，累计点击 %d 个" % self.total_tapped)
 
 
+
+    def _loop_fast(self, dev, W, H, cfg):
+        """快速模式 v3：OpenCV 模板锁定按钮 + 一条 shell 批量连点 + 滑动后等画面真正静止 + 误入自动返回。
+
+        实测教训：
+          - 点击「谢谢」是原地变化，不改变行位置；
+          - 滑动后列表还会惯性滑动约 2.3~3s，必须等画面静止（连续两张截图一致）再取坐标，否则点偏到行上会打开视频；
+          - 批量点击间隔要 ≥0.5s，0.25s 会被微信吞掉（只有第一个生效）。
+        """
+        gap = float(cfg.get("fast_tap_delay", 0.55))
+        mode = cfg.get("mode", "auto")
+
+        def swipe_up():
+            dev.swipe(W // 2, int(0.78 * H), W // 2, int(0.42 * H), 800)
+
+        def swipe_down():
+            dev.swipe(W // 2, int(0.42 * H), W // 2, int(0.78 * H), 800)
+
+        templates = None
+        self.log("快速模式：模板锁定 + 批量连点（间隔 %.2fs）+ 等画面静止" % gap)
+
+        def wait_settle():
+            prev = None
+            last = None
+            for _ in range(12):
+                if self.stop_event.is_set():
+                    return last
+                time.sleep(0.25 if prev is None else 0.15)
+                s = self._safe_shot(dev)
+                if s is None:
+                    return last
+                last = s
+                if prev is not None and float(np.abs(s - prev).mean()) < 0.08:
+                    return s
+                prev = s
+            return last
+
+        def detect(shot):
+            nonlocal templates
+            if templates is None or templates[0][1] is None or templates[1][1] is None:
+                t1, t2 = extract_templates(shot, W, H)
+                old = templates or [(False, None), (True, None)]
+                templates = [(False, t1 if t1 is not None else old[0][1]),
+                             (True, t2 if t2 is not None else old[1][1])]
+            if templates[0][1] is not None and templates[1][1] is not None:
+                pills = find_pills_tm(shot, templates, W, H)
+                if pills:
+                    return pills
+            return find_pills(shot, W, H)
+
+        def back_to_list():
+            for _ in range(2):
+                if self.stop_event.is_set():
+                    return None
+                self.log("  检测不到按钮，按返回键尝试回列表页")
+                dev.run("shell", "input", "keyevent", "KEYCODE_BACK")
+                if not self._sleep(1.0):
+                    return None
+                s = wait_settle()
+                if s is not None and detect(s):
+                    self.log("  已自动返回列表页")
+                    return s
+            return None
+
+        shot = wait_settle()
+        if shot is None:
+            return
+        pills_prev_had = True
+        passes = 0
+        while not self.stop_event.is_set():
+            passes += 1
+            self.log("--- 第 %d 轮 ---" % passes)
+            taps_this_pass = 0
+            unchanged = 0
+            while not self.stop_event.is_set():
+                if not self._wait_if_paused():
+                    break
+                try:
+                    if not dev.is_awake():
+                        self.log("屏幕熄灭，尝试唤醒")
+                        dev.wake(W, H)
+                except Exception:
+                    pass
+                self.screen_no += 1
+                pills = detect(shot)
+                if not pills and pills_prev_had:
+                    recovered = back_to_list()
+                    if recovered is None:
+                        self.log("警告：回不到列表页，已停止（请手动检查手机）")
+                        self.stop_event.set()
+                        break
+                    shot = recovered
+                    pills = detect(shot)
+                unthanked = [p for p in pills if not p["thanked"] and p["y"] + p["h"] <= H - 4]
+                self.log("第 %d 屏：胶囊=%d 未感谢=%d" % (self.screen_no, len(pills), len(unthanked)))
+                self.status(self.state, self.total_tapped, self.screen_no)
+                pills_prev_had = bool(pills)
+
+                llm_points = None
+                if mode == "llm" or (mode == "auto" and len(pills) == 0):
+                    llm_points = llm_find_thanks(shot, cfg, self.log)
+                    if llm_points is None:
+                        self.log("大模型识别失败，本屏跳过")
+                        llm_points = []
+                    elif llm_points:
+                        self.log("大模型识别到 %d 个「谢谢」按钮" % len(llm_points))
+
+                rounds = 0
+                while (unthanked or llm_points) and rounds < 3 and not self.stop_event.is_set():
+                    rounds += 1
+                    if not self._wait_if_paused():
+                        break
+                    if llm_points:
+                        pts = sorted(llm_points, key=lambda p: -p[1])
+                    else:
+                        pts = [(p["x"] + p["w"] // 2, p["y"] + p["h"] // 2)
+                               for p in sorted(unthanked, key=lambda q: -q["y"])]
+                    parts = []
+                    for i, (x, y) in enumerate(pts):
+                        parts.append("input tap %d %d" % (int(x), int(y)))
+                        if i < len(pts) - 1:
+                            parts.append("sleep %.2f" % gap)
+                    dev.run("shell", "; ".join(parts), timeout=120)
+                    for x, y in pts:
+                        self.total_tapped += 1
+                        taps_this_pass += 1
+                        self.log("点击 #%d (%d,%d)" % (self.total_tapped, int(x), int(y)))
+                    self.status("running", self.total_tapped, self.screen_no)
+                    if not self._sleep(0.35):
+                        break
+                    shot = self._safe_shot(dev)
+                    if shot is None:
+                        break
+                    pills = detect(shot)
+                    if not pills and pills_prev_had:
+                        recovered = back_to_list()
+                        if recovered is None:
+                            self.log("警告：回不到列表页，已停止")
+                            self.stop_event.set()
+                            break
+                        shot = recovered
+                        pills = detect(shot)
+                    unthanked = [p for p in pills if not p["thanked"] and p["y"] + p["h"] <= H - 4]
+                    if llm_points is not None:
+                        llm_points = llm_find_thanks(shot, cfg, self.log) if (unthanked or not pills) else []
+                        if llm_points is None:
+                            llm_points = []
+                    if unthanked or llm_points:
+                        self.log("校验第 %d 轮：仍有未感谢，补点" % rounds)
+
+                if self.stop_event.is_set():
+                    break
+                if not self._wait_if_paused():
+                    break
+                before = shot
+                swipe_up()
+                after = wait_settle()
+                if after is None:
+                    break
+                diff = float(np.abs(after - before).mean())
+                self.log("翻页 diff=%.2f 本轮已点=%d 累计=%d" % (diff, taps_this_pass, self.total_tapped))
+                if diff < 0.3:
+                    if not self._sleep(1.5):
+                        break
+                    after2 = wait_settle()
+                    if after2 is None:
+                        break
+                    if float(np.abs(after2 - before).mean()) < 0.3:
+                        unchanged += 1
+                        self.log("页面无变化 (%d/3)" % unchanged)
+                        if unchanged >= 3:
+                            self.log("=== 到底了（本轮点了 %d 个） ===" % taps_this_pass)
+                            break
+                        swipe_up()
+                        shot = wait_settle()
+                        if shot is None:
+                            break
+                        continue
+                    unchanged = 0
+                    shot = after2
+                    continue
+                unchanged = 0
+                shot = after
+
+            if self.stop_event.is_set():
+                break
+            if taps_this_pass == 0 and passes > 1:
+                wait_s = int(cfg.get("idle_wait", 20))
+                self.log("本轮没有新的「谢谢」，等 %d 秒后回顶再查" % wait_s)
+                if not self._sleep(wait_s):
+                    break
+            for _ in range(10):
+                if self.stop_event.is_set() or not self._wait_if_paused():
+                    break
+                swipe_down()
+                if not self._sleep(0.8):
+                    break
+            if not self._sleep(1.0):
+                break
+            self.log("=== 已回到顶部（第 %d 轮结束，累计点 %d 个） ===" % (passes, self.total_tapped))
+            shot = wait_settle()
+            if shot is None:
+                break
+        self.log("已停止，累计点击 %d 个" % self.total_tapped)
+
+
 class App:
     def __init__(self):
         self.cfg = load_config()
@@ -594,8 +861,13 @@ class App:
         self.cmb_mode = ttk.Combobox(f1, textvariable=self.var_mode, state="readonly",
                                      values=[x[1] for x in MODE_LABELS], width=42)
         self.cmb_mode.grid(row=3, column=1, sticky="we", pady=3)
+        self.var_speed = tk.StringVar(value=dict(SPEED_LABELS).get(self.cfg.get("speed", "slow"), SPEED_LABELS[0][1]))
+        ttk.Label(f1, text="速度模式").grid(row=4, column=0, sticky="w", padx=6, pady=3)
+        self.cmb_speed = ttk.Combobox(f1, textvariable=self.var_speed, state="readonly",
+                                      values=[x[1] for x in SPEED_LABELS], width=42)
+        self.cmb_speed.grid(row=4, column=1, sticky="we", pady=3)
         row4 = ttk.Frame(f1)
-        row4.grid(row=4, column=0, columnspan=3, sticky="we", padx=6, pady=4)
+        row4.grid(row=5, column=0, columnspan=3, sticky="we", padx=6, pady=4)
         ttk.Checkbutton(row4, text="演练模式（只检测不点击不滑动）", variable=self.var_dry).pack(side="left")
         self.btn_test = ttk.Button(row4, text="测试连接", command=self._test_llm)
         self.btn_test.pack(side="right")
@@ -656,6 +928,12 @@ class App:
         cfg["api_key"] = self.var_key.get().strip()
         cfg["model"] = self.var_model.get().strip() or DEFAULT_CONFIG["model"]
         cfg["mode"] = mode
+        sp = self.var_speed.get()
+        for key, label in SPEED_LABELS:
+            if label == sp:
+                sp = key
+                break
+        cfg["speed"] = sp
         cfg["dry_run"] = bool(self.var_dry.get())
         dev_sel = self.var_dev.get()
         cfg["serial"] = "" if dev_sel in ("", "自动检测") else dev_sel

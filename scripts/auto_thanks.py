@@ -91,7 +91,10 @@ class Device:
             data = self.run("exec-out", "screencap", "-p", timeout=20)
             if data[:8] == b"\x89PNG\r\n\x1a\n":
                 try:
-                    return np.array(Image.open(io.BytesIO(data)).convert("RGB")).astype(np.int16)
+                    arr = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+                    if arr is None:
+                        raise ValueError("empty decode")
+                    return arr[:, :, ::-1].astype(np.int16)  # BGR->RGB
                 except Exception as e:  # 残缺 PNG
                     last_err = repr(e)
             else:
@@ -174,6 +177,240 @@ def find_pills(im, W, H):
     return pills
 
 
+
+def extract_templates(shot, W, H):
+    """从一张稳定截图里裁出「谢谢」「已感谢」胶囊模板（OpenCV 模板匹配用来锁定按钮）。"""
+    pills = find_pills(shot, W, H)
+    t_thanks = t_thanked = None
+    for p in pills:
+        crop = shot[p["y"]:p["y"] + p["h"], p["x"]:p["x"] + p["w"]].astype(np.uint8)
+        if not p["thanked"] and t_thanks is None:
+            t_thanks = crop
+        if p["thanked"] and t_thanked is None:
+            t_thanked = crop
+    return t_thanks, t_thanked
+
+
+def find_pills_tm(shot, templates, W, H, thresh=0.88):
+    """模板匹配锁定按钮（只在左侧按钮列区域搜索，速度 <50ms）。返回按 y 排序的列表。"""
+    x0, x1 = int(0.10 * W), int(0.42 * W)
+    region = shot[:, x0:x1].astype(np.uint8)
+    found = []
+    for thanked, tpl in templates:
+        if tpl is None:
+            continue
+        if tpl.shape[0] >= region.shape[0] or tpl.shape[1] >= region.shape[1]:
+            continue
+        res = cv2.matchTemplate(region, tpl, cv2.TM_CCOEFF_NORMED)
+        ys, xs = np.where(res >= thresh)
+        if len(xs) == 0:
+            continue
+        scores = res[ys, xs]
+        for idx in np.argsort(-scores):
+            x, y, sc = int(xs[idx]), int(ys[idx]), float(scores[idx])
+            if any(abs(x - f["x"]) < 20 and abs(y - f["y"]) < 20 for f in found):
+                continue
+            found.append(dict(x=x + x0, y=y, w=int(tpl.shape[1]), h=int(tpl.shape[0]),
+                              thanked=bool(thanked), score=sc))
+    found.sort(key=lambda r: r["y"])
+    # 两种模板同一位置只留分数高的
+    final = []
+    for r in found:
+        dup = None
+        for f in final:
+            if abs(r["y"] - f["y"]) < 30 and abs(r["x"] - f["x"]) < 30:
+                dup = f
+                break
+        if dup is None:
+            final.append(r)
+        elif r["score"] > dup["score"]:
+            dup.update(r)
+    final.sort(key=lambda r: r["y"])
+    return final
+
+
+def run_fast(dev, W, H, k, args, log_path, stop_flag, safe_shot):
+    """快速模式 v3（模板锁定 + 批量连点 + 等界面静止 + 误入自动返回）。
+
+    实测数据（本机 1220x2712）：
+      - 点击「谢谢」变「已感谢」是原地变化，不改变行位置（连续 4 次验证位置不变）
+      - 真正会动的是滑动：滑完命令返回后列表还要惯性滑动约 2.3~3.0s 才完全静止；
+        之前快速模式翻页后只等 0.8s 就截图取坐标，坐标是滑动中途的 → 点偏到行上 → 打开视频
+    所以这里：滑动后用连续截图比对，直到「连续两张完全一致」才认为静止；
+    静止后再用模板匹配锁定按钮，从下往上一条 shell 命令批量连点，点完截图校验补点；
+    万一还是离开了列表页（检测不到任何胶囊）→ 自动按返回键回到列表。
+    """
+    def stopped():
+        return os.path.exists(stop_flag)
+
+    def L(msg):
+        log(msg, log_path)
+
+    def swipe_up():
+        dev.swipe(W // 2, int(0.78 * H), W // 2, int(0.42 * H), 800)
+
+    def swipe_down():
+        dev.swipe(W // 2, int(0.42 * H), W // 2, int(0.78 * H), 800)
+
+    gap = args.fast_tap_delay
+    total_tapped = 0
+    screen_no = 0
+    passes = 0
+    templates = None
+    pills_prev_had = True
+
+    def wait_settle(after_swipe=False):
+        """连续截图直到画面静止（两张完全一致）。返回静止截图。"""
+        prev = None
+        last = None
+        for _ in range(12):
+            if stopped():
+                raise SystemExit(0)
+            time.sleep(0.25 if prev is None else 0.15)
+            s = safe_shot()
+            last = s
+            if prev is not None and float(np.abs(s - prev).mean()) < 0.08:
+                return s
+            prev = s
+        return last
+
+    def detect(shot):
+        nonlocal templates
+        if templates is None or templates[0][1] is None or templates[1][1] is None:
+            t1, t2 = extract_templates(shot, W, H)
+            old = templates or [(False, None), (True, None)]
+            templates = [(False, t1 if t1 is not None else old[0][1]),
+                         (True, t2 if t2 is not None else old[1][1])]
+        if templates[0][1] is not None and templates[1][1] is not None:
+            pills = find_pills_tm(shot, templates, W, H)
+            if pills:
+                return pills
+        return find_pills(shot, W, H)  # 兜底：几何检测
+
+    def back_to_list():
+        """检测不到胶囊时，按返回键尝试回到点赞列表页。"""
+        for _ in range(2):
+            if stopped():
+                return None
+            L("  检测不到按钮，按返回键尝试回列表页")
+            dev.run("shell", "input", "keyevent", "KEYCODE_BACK")
+            time.sleep(1.0)
+            s = wait_settle()
+            if detect(s):
+                L("  已自动返回列表页")
+                return s
+        return None
+
+    L(f"=== fast v3 loop start (tap_gap={gap}s) ===")
+    shot = wait_settle()
+    while screen_no < args.max_screens and not stopped():
+        passes += 1
+        L(f"--- pass {passes} ---")
+        taps_this_pass = 0
+        unchanged = 0
+        while screen_no < args.max_screens and not stopped():
+            if not dev.is_awake():
+                L("  screen appears off -> waking")
+                dev.wake()
+            screen_no += 1
+            pills = detect(shot)
+            if not pills and pills_prev_had:
+                recovered = back_to_list()
+                if recovered is None:
+                    L("WARN: 回不到列表页，停止（请手动检查手机界面）")
+                    L(f"=== loop end: screens={screen_no} total_tapped={total_tapped} ===")
+                    return
+                shot = recovered
+                pills = detect(shot)
+            unthanked = [p for p in pills if not p["thanked"] and p["y"] + p["h"] <= H - 4]
+            L(f"screen {screen_no}: pills={len(pills)} unthanked={len(unthanked)}")
+            pills_prev_had = bool(pills)
+
+            # 批量连点：从下往上（下面的先点），一条 shell 命令串行执行
+            rounds = 0
+            while unthanked and rounds < 3 and not stopped():
+                rounds += 1
+                pts = [(p["x"] + p["w"] // 2, p["y"] + p["h"] // 2)
+                       for p in sorted(unthanked, key=lambda q: -q["y"])]
+                if args.max_taps and total_tapped + len(pts) > args.max_taps:
+                    pts = pts[: args.max_taps - total_tapped]
+                if not pts:
+                    break
+                parts = []
+                for i, (x, y) in enumerate(pts):
+                    parts.append(f"input tap {x} {y}")
+                    if i < len(pts) - 1:
+                        parts.append(f"sleep {gap}")
+                dev.run("shell", "; ".join(parts), timeout=120)
+                for x, y in pts:
+                    total_tapped += 1
+                    taps_this_pass += 1
+                    L(f"  tap #{total_tapped} at ({x},{y})")
+                time.sleep(0.35)
+                shot = safe_shot()  # 点击是原地变化（不位移），单张截图确认即可
+                pills = detect(shot)
+                if not pills and pills_prev_had:
+                    recovered = back_to_list()
+                    if recovered is None:
+                        L("WARN: 回不到列表页，停止")
+                        L(f"=== loop end: screens={screen_no} total_tapped={total_tapped} ===")
+                        return
+                    shot = recovered
+                    pills = detect(shot)
+                unthanked = [p for p in pills if not p["thanked"] and p["y"] + p["h"] <= H - 4]
+                if unthanked:
+                    L(f"  verify round {rounds}: {len(unthanked)} unthanked remain, retry")
+
+            if args.max_taps and total_tapped >= args.max_taps:
+                L(f"reached --max-taps {args.max_taps}, exit")
+                L(f"=== loop end: screens={screen_no} total_tapped={total_tapped} ===")
+                return
+
+            # 翻页：滑完必须等画面真正静止（惯性滑动约 2.3~3s）
+            before = shot
+            swipe_up()
+            after = wait_settle(after_swipe=True)
+            diff = float(np.abs(after - before).mean())
+            L(f"  scroll diff={diff:.2f} taps_this_pass={taps_this_pass} total={total_tapped}")
+            if diff < 0.3:
+                time.sleep(1.5)  # 可能正在加载更多
+                after2 = wait_settle()
+                if float(np.abs(after2 - before).mean()) < 0.3:
+                    unchanged += 1
+                    L(f"  no change ({unchanged}/3)")
+                    if unchanged >= 3:
+                        L(f"=== bottom reached. taps_this_pass={taps_this_pass} ===")
+                        break
+                    swipe_up()
+                    shot = wait_settle(after_swipe=True)
+                    continue
+                unchanged = 0
+                shot = after2
+                continue
+            unchanged = 0
+            shot = after
+
+        if args.once or stopped():
+            break
+        if taps_this_pass == 0 and passes > 1:
+            L(f"idle pass: no new thanks buttons; wait {args.idle_wait}s then re-check")
+            for _ in range(args.idle_wait):
+                if stopped():
+                    break
+                time.sleep(1.0)
+            if stopped():
+                break
+        for _ in range(10):
+            if stopped():
+                break
+            swipe_down()
+            time.sleep(0.8)
+        time.sleep(1.0)
+        L(f"=== back to top (pass {passes} done, total_tapped={total_tapped}) ===")
+        shot = wait_settle()
+    L(f"=== loop end: screens={screen_no} total_tapped={total_tapped} ===")
+
+
 def main():
     ap = argparse.ArgumentParser(description="微信视频号点赞列表自动点「谢谢」")
     ap.add_argument("--serial", default=None, help="adb 设备序列号，默认自动选唯一设备")
@@ -184,7 +421,10 @@ def main():
     ap.add_argument("--max-taps", type=int, default=0, help="最多点击多少个（0=不限）")
     ap.add_argument("--max-screens", type=int, default=2000, help="最多扫描多少屏")
     ap.add_argument("--idle-wait", type=int, default=20, help="空跑一轮后等待秒数")
-    ap.add_argument("--tap-delay", type=float, default=1.0, help="每次点击后等待秒数")
+    ap.add_argument("--tap-delay", type=float, default=1.0, help="稳健模式每次点击后等待秒数")
+    ap.add_argument("--fast", action="store_true", help="快速模式：点后只等0.25s即确认、翻页更远更快、复用截图（仍然逐次截图防错位）")
+    ap.add_argument("--fast-tap-delay", type=float, default=0.8, help="快速模式批量连点的间隔秒数（实测 0.25s 微信会吞点击，0.8s 稳定生效）")
+    ap.add_argument("--fast-settle", type=float, default=0.8, help="快速模式滑动后等待秒数")
     args = ap.parse_args()
 
     adb_path = find_adb(args.adb)
@@ -223,6 +463,10 @@ def main():
         log(f"detected {len(pills)} pills:", log_path)
         for p in pills:
             log(f"  y={p['y']} w={p['w']} h={p['h']} -> {'已感谢' if p['thanked'] else '谢谢'}", log_path)
+        return
+
+    if args.fast:
+        run_fast(dev, W, H, k, args, log_path, stop_flag, safe_shot)
         return
 
     total_tapped = 0

@@ -49,6 +49,18 @@ python scripts/auto_thanks.py --serial 496b8fa6
 - adb 会偶发掉线：长跑实测约 27 分钟时 `screencap` 返回空数据导致 PIL 报错崩溃。脚本已内置 PNG 魔数校验 + 重试 + `adb reconnect` + 循环内无限重连恢复；手工恢复用 `adb kill-server && adb start-server`。
 - 检测阈值按 1220x2712 标定，其它分辨率按 `k = 屏宽/1220` 等比缩放；换机型识别不到时用 `--dry-run` 量实际胶囊坐标后调 `find_pills`。
 
+## 快速模式
+
+```bash
+python scripts/auto_thanks.py --fast --fast-tap-delay 0.55 --log fast.log
+```
+
+- OpenCV 模板匹配锁定「谢谢/已感谢」按钮，几何检测兜底
+- 滑动后连续截图直到画面静止（惯性约 2.3~3s）再取坐标
+- 静止后一条 adb shell 批量连点整屏（间隔 0.55s，从下往上），点完截图校验补点
+- 检测不到按钮自动按返回键回列表页
+- 实测约 30+ 个/分（稳健模式 13 个/分），全程无漏点无错点
+
 ## GUI / exe 版
 
 `gui/wechat_thanks_gui.py` 是带界面的 Windows 桌面版（tkinter，打包为单文件 exe）：
