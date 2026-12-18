@@ -1,0 +1,57 @@
+# wechat-channels-auto-thanks
+
+用 adb + OpenCV 自动在微信视频号「点赞」通知列表里逐个点击「谢谢」（点后变成「已感谢」），
+自动向下翻页、到底回顶循环，直到手动停止。也打包成了 WorkBuddy / Claude 风格的 Agent Skill。
+
+## 它做什么
+
+- 截图识别当前屏所有「谢谢」按钮（浅灰胶囊，宽 153 / 高 66 @1220 宽基准）
+- 逐个点击；已变成「已感谢」（带红花图标、宽 186）的自动跳过
+- 每点一次重新截图，适应点击后布局下移约 32px
+- 上滑翻页约 3 行，和 7 行可视区重叠，不会漏掉未点条目
+- 滑到底（连续 3 次无变化）自动回顶再扫，循环直到停止
+- 息屏自动唤醒
+
+## 前置条件
+
+1. 安卓手机 USB 连接电脑，开启 USB 调试并授权（`adb devices` 状态为 `device`）
+2. 手机解锁并停留在微信 → 视频号消息 →「点赞」列表页
+3. 电脑有 Python 3，安装依赖：
+
+```bash
+pip install -r requirements.txt
+```
+
+## 用法
+
+```bash
+# 只识别不点击（先确认能检测到按钮）
+python scripts/auto_thanks.py --dry-run
+
+# 开始自动循环（Ctrl+C 停止；或在日志同目录 touch stop.flag）
+python scripts/auto_thanks.py --log auto_thanks.log
+
+# 只跑一遍 / 最多点 N 个 / 指定设备
+python scripts/auto_thanks.py --once
+python scripts/auto_thanks.py --max-taps 50
+python scripts/auto_thanks.py --serial 496b8fa6
+```
+
+常用参数：`--adb` 指定 adb 路径；`--idle-wait` 空跑等待秒数（默认 20）；`--tap-delay` 点击间隔（默认 1.0）。
+
+## 原理与实测坑
+
+- 微信视频号该页面 `uiautomator dump` 返回空壳节点，**抓不到控件树**，只能截图 + OpenCV 颜色/尺寸检测。
+- 按钮两种状态靠宽度 + 红色花朵像素区分：`谢谢` 宽 153 无红像素，`已感谢` 宽 186 有红像素。
+- 点完一个按钮变宽，整列下移约 32px，必须每点一次重新截图定位。
+- 滑动参数 `610 1900 → 610 1200 900ms` 实测位移约 1014px ≈ 3.2 行（行距 317px），保留重叠防漏项。
+- 列表有「正在加载…」阶段，滑动无效时等 2.5s 复查，连续 3 次无变化才判到底。
+- 检测阈值按 1220x2712 标定，其它分辨率按 `k = 屏宽/1220` 等比缩放；换机型识别不到时用 `--dry-run` 量实际胶囊坐标后调 `find_pills`。
+
+## 作为 Skill 安装
+
+把本目录整个复制到 `~/.workbuddy-ai/skills/wechat-channels-auto-thanks/` 即可，入口是 `SKILL.md`。
+
+## License
+
+MIT
