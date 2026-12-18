@@ -72,5 +72,6 @@ python scripts/auto_thanks.py --max-taps 50
 ## 文件
 
 - `scripts/auto_thanks.py` — 主脚本（识别 + 点击 + 翻页 + 回顶循环，支持 --dry-run/--once/--max-taps/--serial/--adb）
+- `gui/wechat_thanks_gui.py` — Windows GUI/exe 版：大模型 API 配置 + 启动/暂停/继续/停止 + 演练模式（默认地址 http://127.0.0.1:7866/v1、模型 zc，配置明文存 exe 同目录）
 - `README.md` — 仓库说明
 - `requirements.txt` — 依赖

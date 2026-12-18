@@ -49,6 +49,18 @@ python scripts/auto_thanks.py --serial 496b8fa6
 - adb 会偶发掉线：长跑实测约 27 分钟时 `screencap` 返回空数据导致 PIL 报错崩溃。脚本已内置 PNG 魔数校验 + 重试 + `adb reconnect` + 循环内无限重连恢复；手工恢复用 `adb kill-server && adb start-server`。
 - 检测阈值按 1220x2712 标定，其它分辨率按 `k = 屏宽/1220` 等比缩放；换机型识别不到时用 `--dry-run` 量实际胶囊坐标后调 `find_pills`。
 
+## GUI / exe 版
+
+`gui/wechat_thanks_gui.py` 是带界面的 Windows 桌面版（tkinter，打包为单文件 exe）：
+
+- 大模型 API 配置（OpenAI 兼容）：接口地址、API Key、模型名，默认 `http://127.0.0.1:7866/v1` / `zc`，明文保存在 exe 同目录 `wechat_thanks_config.json`
+- 识别模式：自动（CV 优先 + 大模型视觉兜底）/ 仅 CV / 仅大模型
+- 按钮：启动点谢谢 / 暂停 / 继续 / 停止；另有演练模式（只检测不点击）、测试连接、刷新设备
+- 日志窗口实时输出
+
+源码运行：`python gui/wechat_thanks_gui.py`（需带 tkinter 的 Python）；
+打包：`gui/build_exe.bat` 或见 `gui/README.md`；GitHub Release 提供打包好的 exe。
+
 ## 作为 Skill 安装
 
 把本目录整个复制到 `~/.workbuddy-ai/skills/wechat-channels-auto-thanks/` 即可，入口是 `SKILL.md`。

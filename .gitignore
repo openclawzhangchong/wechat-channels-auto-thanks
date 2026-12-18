@@ -3,3 +3,8 @@ __pycache__/
 *.log
 stop.flag
 *.png
+gui/build/
+gui/dist/
+gui/*.log
+gui/*.cfg.json
+gui/wechat_thanks_config.json
