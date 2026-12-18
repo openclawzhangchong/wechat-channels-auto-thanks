@@ -70,14 +70,36 @@ class Device:
         self.serial = serial
 
     def run(self, *args, timeout=30):
-        return subprocess.run(
-            [self.adb_path, "-s", self.serial, *args],
-            capture_output=True, timeout=timeout,
-        ).stdout
+        try:
+            return subprocess.run(
+                [self.adb_path, "-s", self.serial, *args],
+                capture_output=True, timeout=timeout,
+            ).stdout
+        except subprocess.TimeoutExpired:
+            return b""
+
+    def reconnect(self):
+        try:
+            subprocess.run([self.adb_path, "reconnect"], capture_output=True, timeout=10)
+        except Exception:
+            pass
 
     def screenshot(self):
-        data = self.run("exec-out", "screencap", "-p")
-        return np.array(Image.open(io.BytesIO(data)).convert("RGB")).astype(np.int16)
+        """带重试的截图：adb 偶发掉线时 screencap 返回空数据，不能直接抛异常把循环弄死。"""
+        last_err = ""
+        for attempt in range(8):
+            data = self.run("exec-out", "screencap", "-p", timeout=20)
+            if data[:8] == b"\x89PNG\r\n\x1a\n":
+                try:
+                    return np.array(Image.open(io.BytesIO(data)).convert("RGB")).astype(np.int16)
+                except Exception as e:  # 残缺 PNG
+                    last_err = repr(e)
+            else:
+                last_err = f"bad screencap data len={len(data)}"
+            if attempt in (2, 5):
+                self.reconnect()
+            time.sleep(1.5)
+        raise RuntimeError(f"screenshot failed after retries: {last_err}")
 
     def tap(self, x, y):
         self.run("shell", "input", "tap", str(int(x)), str(int(y)))
@@ -184,6 +206,17 @@ def main():
 
     log(f"=== loop start adb={adb_path} serial={serial} screen={W}x{H} k={k:.3f} ===", log_path)
 
+    def safe_shot():
+        """循环里用的截图：掉线/空数据时无限重连重试，直到恢复或用户叫停。"""
+        while not stopped():
+            try:
+                return dev.screenshot()
+            except RuntimeError as e:
+                log(f"  screenshot failed: {e}; reconnect & retry in 3s", log_path)
+                dev.reconnect()
+                time.sleep(3.0)
+        raise SystemExit(0)
+
     if args.dry_run:
         im = dev.screenshot()
         pills = find_pills(im, W, H)
@@ -205,7 +238,7 @@ def main():
                 log("  screen appears off -> waking", log_path)
                 dev.wake()
             screen_no += 1
-            shot = dev.screenshot()
+            shot = safe_shot()
             pills = find_pills(shot, W, H)
             unthanked = [p for p in pills if not p["thanked"]]
             log(f"screen {screen_no}: pills={len(pills)} unthanked={len(unthanked)}", log_path)
@@ -220,7 +253,7 @@ def main():
                     log(f"reached --max-taps {args.max_taps}, exit", log_path)
                     log(f"=== loop end: screens={screen_no} total_tapped={total_tapped} ===", log_path)
                     return
-                shot = dev.screenshot()
+                shot = safe_shot()
                 pills = find_pills(shot, W, H)
                 unthanked = [p for p in pills if not p["thanked"] and p["y"] + p["h"] <= H - 4]
                 if not unthanked:
@@ -241,7 +274,7 @@ def main():
                 log(f"  tap #{total_tapped} at ({cx},{cy}) [pill y={p['y']}]", log_path)
                 time.sleep(args.tap_delay)
 
-            shot_after = dev.screenshot()
+            shot_after = safe_shot()
             left = [p for p in find_pills(shot_after, W, H) if not p["thanked"]]
             if left:
                 log(f"  WARN: {len(left)} unthanked remain: {[p['y'] for p in left]}", log_path)
@@ -249,12 +282,12 @@ def main():
             before = shot_after
             swipe_up()
             time.sleep(1.5)
-            after = dev.screenshot()
+            after = safe_shot()
             diff = float(np.abs(after - before).mean())
             log(f"  scroll diff={diff:.2f} taps_this_pass={taps_this_pass} total={total_tapped}", log_path)
             if diff < 0.3:
                 time.sleep(2.5)  # 可能正在加载更多
-                after2 = dev.screenshot()
+                after2 = safe_shot()
                 if float(np.abs(after2 - before).mean()) < 0.3:
                     unchanged += 1
                     log(f"  no change ({unchanged}/3)", log_path)
