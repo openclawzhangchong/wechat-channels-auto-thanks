@@ -189,7 +189,7 @@ def find_pills(im, W, H):
     r, g, b = im[:, :, 0], im[:, :, 1], im[:, :, 2]
     mn = np.minimum(np.minimum(r, g), b)
     mx = np.maximum(np.maximum(r, g), b)
-    gray = ((mx - mn) <= 6) & (mn >= 226) & (mn <= 252)
+    gray = ((mx - mn) <= 6) & (mn >= 226) & (mn <= 249)
 
     mask = np.zeros((H, W), np.uint8)
     y_from = int(0.22 * H)
@@ -841,6 +841,36 @@ class Runner:
 GRID_SWIPE_DOWN = (610, 1000, 610, 2250, 500)
 
 
+def selftest():
+    """合成 8 种规格的胶囊按钮（含实测两种规格 159/169/192/207 宽），验证 find_pills 自适应。"""
+    W, H = 1220, 2712
+    cases = [(159, 78, False), (169, 78, False), (192, 78, True), (207, 78, True),
+             (120, 60, False), (260, 100, True), (200, 96, False), (150, 74, True)]
+    fails = 0
+    for (pw, ph, thanked) in cases:
+        im = np.full((H, W, 3), 255, np.uint8)
+        # 背景放几行灰分隔线 + 干扰文字块，模拟真实列表
+        for yy in range(900, 2600, 177):
+            cv2.line(im, (40, yy), (1180, yy), (251, 251, 251), 2)
+        x0, y0 = 1187 - pw, 1200
+        cv2.rectangle(im, (x0, y0), (x0 + pw - 1, y0 + ph - 1), (242, 242, 242), -1)
+        tx0 = x0 + int(pw * 0.36)
+        for i in range(4):   # 用几根细竖条近似文字笔画（真实笔画细，形态学闭运算能填上）
+            bx = tx0 + i * int(pw * 0.14)
+            cv2.rectangle(im, (bx, y0 + int(ph * 0.30)), (bx + max(3, int(pw * 0.05)), y0 + int(ph * 0.70)),
+                          (25, 25, 25), -1)
+        if thanked:
+            cv2.circle(im, (x0 + int(pw * 0.17), y0 + ph // 2), max(4, int(ph * 0.20)), (205, 65, 65), -1)
+        pills = find_pills(im.astype(np.int16), W, H)
+        ok = (len(pills) == 1 and pills[0]["thanked"] == thanked
+              and abs(pills[0]["w"] - pw) <= 12 and abs(pills[0]["h"] - ph) <= 8)
+        print(("PASS" if ok else "FAIL"),
+              f"w={pw:3d} h={ph:3d} thanked={str(thanked):5s} -> {pills}")
+        fails += 0 if ok else 1
+    print("selftest:", "PASS" if fails == 0 else f"FAIL({fails})")
+    return 0 if fails == 0 else 1
+
+
 def main():
     ap = argparse.ArgumentParser(description="微信视频号：逐视频自动点「谢谢」（点赞+推荐列表）")
     ap.add_argument("--serial", default=None)
@@ -858,7 +888,10 @@ def main():
     ap.add_argument("--back-wait", type=float, default=1.2, help="返回后等待秒")
     ap.add_argument("--heartbeat", type=float, default=120.0, help="每 N 秒存一张现场图 debug/live.jpg（0=关）")
     ap.add_argument("--stop-on-anomaly", action="store_true", help="遇到异常立即停下交给人工/视觉修复")
+    ap.add_argument("--selftest", action="store_true", help="离线自检：多规格胶囊按钮自适应识别")
     args = ap.parse_args()
+    if args.selftest:
+        sys.exit(selftest())
 
     if args.fresh and os.path.exists(args.state):
         os.remove(args.state)

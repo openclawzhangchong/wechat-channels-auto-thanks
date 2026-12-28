@@ -15,8 +15,12 @@ python scripts/video_thanks.py                 # 跑全部未处理视频（可 
 python scripts/video_thanks.py --dry-run       # 只识别不点击，看会打开哪个格子
 python scripts/video_thanks.py --max-videos 3  # 这次最多处理 3 个
 python scripts/video_thanks.py --fresh         # 清空进度 video_thanks_state.json 从头跑
+python scripts/video_thanks.py --selftest        # 离线自检：合成 8 种规格胶囊（含实测 159/169/192/207 宽）验证自适应
 python scripts/video_thanks.py --stop-on-anomaly  # 遇到异常立即停下，留给人工/视觉修复
 ```
+
+> 实测两种规格（推荐列表 / 点赞列表）：`谢谢` 159×78 / 169×78，`已感谢` 192×78 / 207×78（基准 1220 宽），
+> 全部右对齐到 x≈1187。脚本不写死任何尺寸，点击点取检测框中心，规格变化/缩放/字号变化都不会点错。
 
 特点：
 
