@@ -567,14 +567,14 @@ class Runner:
             after_sig = [(p["y"], p["thanked"]) for p in after_pills]
             d = self.diff_band(before, after)
             screens += 1
-            moved = (after_sig != before_sig) or d > 1.0
+            moved = (after_sig != before_sig) or d > 3.5
             if not moved:
                 time.sleep(1.4)
                 after2 = self.shot()
                 pills2 = find_pills(after2, self.W, self.H)
                 sig2 = [(p["y"], p["thanked"]) for p in pills2]
                 d2 = self.diff_band(before, after2)
-                if sig2 == before_sig and d2 < 1.0:
+                if sig2 == before_sig and d2 < 3.5:
                     unchanged += 1
                     self.log(f"  [{kind}] scroll band_diff={d:.2f}/{d2:.2f} pills_same no-change {unchanged}/2")
                     if unchanged >= 2:
