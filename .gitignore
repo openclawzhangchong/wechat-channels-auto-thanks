@@ -8,3 +8,7 @@ gui/dist/
 gui/*.log
 gui/*.cfg.json
 gui/wechat_thanks_config.json
+scripts/debug/
+scripts/run.out
+scripts/video_thanks_state.json
+*.jpg

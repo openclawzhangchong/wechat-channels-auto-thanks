@@ -89,8 +89,36 @@ python scripts/auto_thanks.py --fast --fast-tap-delay 0.55
 - **adb 会偶发掉线**：长跑约 27 分钟时 `screencap` 返回空数据导致 `PIL.UnidentifiedImageError` 崩掉（实测）。脚本已内置：截图校验 PNG 魔数 + 最多 8 次重试（中途 `adb reconnect`），循环内 `safe_shot()` 无限重连直到设备恢复或用户叫停。手工恢复：`adb kill-server && adb start-server`。
 - **勿碰顶部标签栏**：只在列表区域（屏高 37%~70%）滑动，避免误切到「评论/关注」标签。
 
+## 逐个视频全自动模式（scripts/video_thanks.py）
+
+当用户说「把我主页每个视频的点赞/推荐列表里的谢谢都点掉」「一个视频一个视频点进去点谢谢」时用这个。
+
+- 手机停在：微信 → 视频号 → 我的主页 → 「视频」标签页（3 列宫格；列表位置不限，脚本会自己滑到顶）
+- 运行：`python scripts/video_thanks.py --stop-on-anomaly`
+- 每个视频：点底部 大拇指（赞）→ 底部半屏列表点「谢谢」并上滑翻页到底 → 点左上圆钮(66,774)收起 →
+  点底部 爱心（推荐）→ 同样处理 → 按返回退出视频回宫格 → 按缩略图指纹找下一个未处理视频
+- 入口/图标坐标（1220×2712 基准，k=W/1220 缩放）：赞图标 (700,2506)、爱心 (991,2501)、收起圆钮 (66,774)
+- 「谢谢」自适应：右侧浅灰(≈242)中性色圆角胶囊连通域，高 1.4%~5%H、长宽比 1.3~4.2、右对齐、内部有深色文字；
+  内部有红色花朵像素 = 已感谢（不再依赖固定 153/186 宽度）
+- 翻页到底判定：胶囊 y 签名 + 中间内容区（0.30H~0.86H）像素差；列表底部有一直转的加载小点，
+  不能拿整屏 diff 判到底（会永远判不到底）
+- 播放页识别：底部深色栏 + 四个图标框（664,2464 等）内亮像素；横屏/带黑边视频底栏是深灰 RGB≈30,29,26，不能只认纯黑
+- 缩略图指纹：16×16 均值哈希 + 4×4 彩色均值；进度存 `scripts/video_thanks_state.json`，
+  重跑自动跳过 done；相同缩略图按本屏出现次序区分
+- 异常现场：`scripts/debug/ANOMALY_<tag>_<时间>.png` + `debug/anomaly.flag`，日志含 `ANOMALY [tag]`
+- 常见坑：手机息屏会掉 adb（offline）——先 `adb shell svc power stayon true` 并把 `screen_off_timeout` 调大；
+  横屏视频页若被误判会导致在视频画面上乱点，改 `is_video_page` 后已验证
+- 「已感谢」再点一次会**退回「谢谢」**（toggle），绝不能点 thanked=True 的胶囊
+- 0.38s 极速连点偶发弹「用户资料卡」盖住列表：脚本检测到「无胶囊 + 无列表头 + 不是视频页」→ BACK 关闭后继续；
+  若列表被关回视频页则直接结束该列表（不乱按返回）
+- 提速默认值：tap_delay 0.45 / after_tap_wait 0.5 / open_wait 1.8 / scroll_delay 0.9 / back_wait 1.2，
+  校验截图复用不再重复截屏，实测约快 30%
+- 巡检：每 2 分钟看 `scripts/debug/heartbeat.txt` + `scripts/debug/live.jpg`（脚本每 --heartbeat 120s 自动刷新）
+  和日志里的 `ANOMALY`；发现卡住/跑偏立即停任务、看图、人工恢复后从 state 断点续跑
+
 ## 文件
 
+- `scripts/video_thanks.py` — 逐视频全自动点「谢谢」（赞+推荐列表、自适应按钮、宫格遍历、断点续跑）
 - `scripts/auto_thanks.py` — 主脚本（识别 + 点击 + 翻页 + 回顶循环，支持 --dry-run/--once/--max-taps/--serial/--adb）
 - `gui/wechat_thanks_gui.py` — Windows GUI/exe 版：大模型 API 配置 + 启动/暂停/继续/停止 + 演练模式（默认地址 http://127.0.0.1:7866/v1、模型 zc，配置明文存 exe 同目录）
 - `README.md` — 仓库说明
