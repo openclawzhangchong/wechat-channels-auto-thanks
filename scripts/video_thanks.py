@@ -361,6 +361,49 @@ def fp_same(a, b, ham_max=14, col_max=9.0):
 
 
 # --------------------------------------------------------------------------
+# 按钮规格锁定：实测两种规格（基准 1220 宽，均右对齐到 x≈1187）
+#   点赞列表：谢谢 169x78 / 已感谢 207x78
+#   推荐列表：谢谢 159x78 / 已感谢 192x78
+# 每屏先用实测宽度投票锁定当前属于哪种规格，再按该规格的期望宽高校验每个胶囊，
+# 不合规格的（粘连/误检/半截）丢掉不点 —— 规格变了/未知则退回纯几何自适应。
+# --------------------------------------------------------------------------
+SPECS = {
+    "like": {"thank": (169.0, 78.0), "thanked": (207.0, 78.0)},
+    "recommend": {"thank": (159.0, 78.0), "thanked": (192.0, 78.0)},
+}
+RIGHT_EDGE = 1187.0
+
+
+def detect_spec(pills, W, H):
+    """按当前屏胶囊实测宽高投票，判断是哪种规格；无法匹配返回 'unknown'（走几何自适应）。"""
+    k = W / BASE_W
+    votes = {}
+    for name, sp in SPECS.items():
+        for p in pills:
+            exp_w, exp_h = sp["thanked"] if p["thanked"] else sp["thank"]
+            if abs(p["w"] / k - exp_w) <= 5 and abs(p["h"] / k - exp_h) <= 5:
+                votes[name] = votes.get(name, 0) + 1
+    if not votes:
+        return "unknown"
+    return max(votes, key=votes.get)
+
+
+def filter_spec(pills, spec, W, H):
+    """只保留符合该规格宽高/右对齐的胶囊（防误检框），点的时候坐标才准。"""
+    k = W / BASE_W
+    sp = SPECS[spec]
+    out = []
+    for p in pills:
+        exp_w, exp_h = sp["thanked"] if p["thanked"] else sp["thank"]
+        if abs(p["w"] / k - exp_w) > 7 or abs(p["h"] / k - exp_h) > 6:
+            continue
+        if abs((p["x"] + p["w"]) / k - RIGHT_EDGE) > 8:
+            continue
+        out.append(p)
+    return out
+
+
+# --------------------------------------------------------------------------
 # 状态与持久化
 # --------------------------------------------------------------------------
 class State:
@@ -406,6 +449,7 @@ class Runner:
         self.last_hb = 0.0
         self.last_stage = ""
         self.overlays = 0
+        self.skip_fps = []      # 本次运行里失败的视频，避免同一次运行反复重试
 
     # ---- 基础 ----
     def log(self, msg):
@@ -491,11 +535,11 @@ class Runner:
             if im is None:
                 im = self.shot()
                 pills = find_pills(im, self.W, self.H)
-            if not pills and not has_sheet(im, self.W, self.H):
-                # 列表既没胶囊也没胶囊头：要么被资料卡等浮层盖住了，要么列表已关
+            if not pills:
                 if is_video_page(im, self.W, self.H):
                     self.log(f"  [{kind}] list already closed -> stop sheet")
                     break
+                # 列表被用户资料卡等浮层盖住（列表变暗，胶囊检测归零）→ 返回键关掉
                 self.overlays += 1
                 if self.overlays > 8:
                     self.anomaly("sheet_overlay_stuck", im, "overlay keeps covering list")
@@ -505,9 +549,15 @@ class Runner:
                 time.sleep(0.9)
                 im = None
                 continue
+            spec = detect_spec(pills, self.W, self.H)
+            n_all = len(pills)
+            if spec in SPECS:
+                locked = filter_spec(pills, spec, self.W, self.H)
+                if locked:
+                    pills = locked
             un = [p for p in pills if not p["thanked"]]
             targets = [p for p in un if stuck_y.get(p["y"], 0) < 3]
-            self.log(f"  [{kind}] screen pills={len(pills)} unthanked={len(un)} targets={len(targets)}")
+            self.log(f"  [{kind}] spec={spec} pills={len(pills)}/{n_all} unthanked={len(un)} targets={len(targets)}")
             if targets:
                 if args.dry_run:
                     for p in targets:
@@ -524,9 +574,17 @@ class Runner:
                 time.sleep(args.after_tap_wait)
                 after = self.shot()
                 pills2 = find_pills(after, self.W, self.H)
-                if not pills2 and not has_sheet(after, self.W, self.H) and not is_video_page(after, self.W, self.H):
-                    # 快速连点时偶发：某一击落在行上弹出用户资料卡盖住列表 → 返回键关掉再校验
-                    self.log("  overlay after batch (profile card?) -> BACK to dismiss")
+                for _try in range(2):
+                    if pills2 or is_video_page(after, self.W, self.H):
+                        break
+                    # 偶发：一击落在行空白处弹出用户资料卡（底部卡片）盖住列表，列表变暗→胶囊归零
+                    # 先等 0.4s 让卡片动画到位再判断（半暗状态曾骗过 has_sheet），再 BACK 关闭后重检
+                    time.sleep(0.4)
+                    after = self.shot()
+                    pills2 = find_pills(after, self.W, self.H)
+                    if pills2 or is_video_page(after, self.W, self.H):
+                        break
+                    self.log(f"  overlay after batch (profile card?) -> BACK to dismiss ({_try + 1})")
                     self.dev.back()
                     time.sleep(0.9)
                     after = self.shot()
@@ -562,7 +620,8 @@ class Runner:
             before_sig = [(p["y"], p["thanked"]) for p in pills]
             self.swipe_px(*SHEET_SWIPE)
             time.sleep(args.scroll_delay)
-            after = self.shot()
+            first = self.shot()
+            after = self.wait_still(first)      # 等滑动惯性停稳再取坐标
             after_pills = find_pills(after, self.W, self.H)
             after_sig = [(p["y"], p["thanked"]) for p in after_pills]
             d = self.diff_band(before, after)
@@ -597,6 +656,18 @@ class Runner:
         H = self.H
         y0, y1 = int(0.30 * H), int(0.86 * H)
         return float(np.abs(a[y0:y1] - b[y0:y1]).mean())
+
+    def wait_still(self, first, tries=3, gap=0.45, thr=0.6):
+        """等列表画面静止：滑动惯性/布局动画没停就取坐标是资料卡误弹的根因。"""
+        cur = first
+        for _ in range(tries):
+            time.sleep(gap)
+            nxt = self.shot()
+            d = self.diff_band(cur, nxt)
+            cur = nxt
+            if d < thr:
+                return nxt
+        return cur
 
     def close_sheet(self, ref_before):
         """关闭半屏列表：点收起圆钮；不行再按返回。返回关闭后的截图。"""
@@ -640,6 +711,8 @@ class Runner:
                 events.append({"kind": kind, "opened": False, "taps": 0})
                 continue
             self.log(f"  [{kind}] list opened: pills={len(pills)}")
+            im = self.wait_still(im, tries=2, gap=0.35)
+            pills = find_pills(im, self.W, self.H)
             t = self.process_sheet(kind, im, pills)
             events.append({"kind": kind, "opened": True, "taps": t})
             self.sheets_done += 1
@@ -709,6 +782,7 @@ class Runner:
                 grp["occ"] += 1
                 processed = sum(1 for v in state.videos
                                 if v.get("status") in ("done", "failed") and fp_same(v["fp"], fp))
+                processed += sum(1 for sf in self.skip_fps if fp_same(sf, fp))
                 if grp["occ"] > processed:
                     out.append((cell, fp))
         return out
@@ -817,18 +891,23 @@ class Runner:
                          f"videos_done={self.videos_done} ---")
             else:
                 self.anomaly("video_failed", self.shot(), f"process_video failed events={events}")
-                state.add(fp, {"status": "failed", "events": events, "ts": time.strftime("%F %T")})
-                # 尝试恢复到宫格
-                for _ in range(3):
+                # 记为 retry：下次运行会重试这个视频；本次运行内跳过免得死循环
+                state.add(fp, {"status": "retry", "events": events, "ts": time.strftime("%F %T")})
+                self.skip_fps.append(fp)
+                # 恢复到宫格：视频页→BACK；列表/资料卡→点收起或 BACK
+                for _ in range(8):
                     im3 = self.shot()
-                    if is_grid_page(im3, self.W, self.H):
+                    if is_grid_page(im3, self.W, self.H) and not is_video_page(im3, self.W, self.H):
                         break
-                    if has_sheet(im3, self.W, self.H):
-                        self.dev.tap(int(CHEVRON[0] * self.k), int(CHEVRON[1] * self.k))
-                        time.sleep(1.0)
-                    else:
+                    if is_video_page(im3, self.W, self.H):
                         self.dev.back()
                         time.sleep(1.2)
+                    elif find_pills(im3, self.W, self.H) or has_sheet(im3, self.W, self.H):
+                        self.dev.tap(int(CHEVRON[0] * self.k), int(CHEVRON[1] * self.k))
+                        time.sleep(1.1)
+                    else:
+                        self.dev.back()
+                        time.sleep(1.0)
                 processed_this_run += 1
                 if args.stop_on_anomaly:
                     self.log("stop_on_anomaly set -> exit for visual repair")
@@ -881,10 +960,10 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="只识别不点击")
     ap.add_argument("--max-videos", type=int, default=0, help="本次最多处理多少个视频（0=不限）")
     ap.add_argument("--max-sheet-screens", type=int, default=400, help="单个列表最多翻多少屏")
-    ap.add_argument("--tap-delay", type=float, default=0.45, help="批量点谢谢时每次间隔秒（0.45 实测稳；被吞/弹资料卡会自动补点/关闭）")
+    ap.add_argument("--tap-delay", type=float, default=0.52, help="批量点谢谢时每次间隔秒（实测 0.5 稳；<0.5 易触发行误点弹资料卡）")
     ap.add_argument("--after-tap-wait", type=float, default=0.5, help="一批点完后到截图校验的等待秒")
     ap.add_argument("--open-wait", type=float, default=1.8, help="点开视频/列表后等待秒")
-    ap.add_argument("--scroll-delay", type=float, default=0.9, help="滑动后等待秒")
+    ap.add_argument("--scroll-delay", type=float, default=0.45, help="滑动后首张截图前等待秒（随后还会等画面静止）")
     ap.add_argument("--back-wait", type=float, default=1.2, help="返回后等待秒")
     ap.add_argument("--heartbeat", type=float, default=120.0, help="每 N 秒存一张现场图 debug/live.jpg（0=关）")
     ap.add_argument("--stop-on-anomaly", action="store_true", help="遇到异常立即停下交给人工/视觉修复")

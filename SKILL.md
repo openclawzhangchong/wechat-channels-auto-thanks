@@ -109,6 +109,11 @@ python scripts/auto_thanks.py --fast --fast-tap-delay 0.55
 - 常见坑：手机息屏会掉 adb（offline）——先 `adb shell svc power stayon true` 并把 `screen_off_timeout` 调大；
   横屏视频页若被误判会导致在视频画面上乱点，改 `is_video_page` 后已验证
 - 「已感谢」再点一次会**退回「谢谢」**（toggle），绝不能点 thanked=True 的胶囊
+- 双规格显式锁定：每屏按实测宽高投票识别 like(169/207) 或 recommend(159/192)，右对齐 x≈1187，
+  不合规格的胶囊丢弃不点；spec=unknown 时退回纯几何自适应
+- 点错根因：滑动惯性没停就取坐标 → 一击落在行空白弹用户资料卡 → 整批点击被吞。
+  必须滑动后 wait_still（内容区 diff<0.6 才继续）；tap_delay 稳妥值 0.52；资料卡自愈要等 0.4s 再判断再 BACK
+- 失败视频记 retry 并自动恢复宫格，下次运行重试（不再记 failed 被永久跳过）
 - 0.38s 极速连点偶发弹「用户资料卡」盖住列表：脚本检测到「无胶囊 + 无列表头 + 不是视频页」→ BACK 关闭后继续；
   若列表被关回视频页则直接结束该列表（不乱按返回）。0.45s 实测仍会偶发（约每 10+ 视频一次），自愈后自动补点整屏；
   整批落空（still_unthanked=10）就是资料卡吞了全部点击，BACK 后重试即可，日志有 `overlay after batch`
@@ -116,8 +121,8 @@ python scripts/auto_thanks.py --fast --fast-tap-delay 0.55
 - 扫码/截图回收：`shot()` 内置 `--heartbeat 120` 心跳图（`debug/live.jpg` + `heartbeat.txt`），
   agent 巡检节奏：每 2 分钟 `tail -5 video_thanks.log` + 看 `debug/heartbeat.txt` + 看 `debug/live.jpg`；
   有 `ANOMALY` 或心跳停在同一步超过 2 分钟 → 停任务、截图诊断、修复后从 state 断点续跑
-- 提速默认值：tap_delay 0.45 / after_tap_wait 0.5 / open_wait 1.8 / scroll_delay 0.9 / back_wait 1.2，
-  校验截图复用不再重复截屏，实测约快 30%
+- 提速默认值：tap_delay 0.52 / after_tap_wait 0.5 / open_wait 1.8 / scroll_delay 0.45(+等静止) / back_wait 1.2，
+  校验截图复用不再重复截屏，实测约快 20~30%
 - 巡检：每 2 分钟看 `scripts/debug/heartbeat.txt` + `scripts/debug/live.jpg`（脚本每 --heartbeat 120s 自动刷新）
   和日志里的 `ANOMALY`；发现卡住/跑偏立即停任务、看图、人工恢复后从 state 断点续跑
 
