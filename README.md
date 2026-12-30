@@ -46,6 +46,8 @@ python scripts/video_thanks.py --stop-on-anomaly  # 遇到异常立即停下，�
   若列表被意外关闭（回到视频页）则优雅结束该列表，不盲目按返回把页面退飞。
 - **巡检心跳**：每 `--heartbeat` 秒（默认 120s）把现场截图压成 `scripts/debug/live.jpg` 并写 `debug/heartbeat.txt`
   （时间 + 当前阶段），agent 每 2 分钟看一眼就能及时发现卡住/跑偏。
+- **掉线干净退出**：手机被拔/没电/休眠导致连续 `--max-shot-fails`（默认 12，约 2~4 分钟）截图失败时，
+  写 `debug/disconnected.flag` 并以退出码 3 结束（不再整夜空转、也不因 Windows 权限异常崩溃）；手机接回重跑即从断点续跑。
 - **提速参数**（实测约快 30%）：`--tap-delay 0.45`、`--after-tap-wait 0.5`、`--open-wait 1.8`、
   `--scroll-delay 0.9`、`--back-wait 1.2`；一批点完复用校验截图不再二次截屏；列表已打开时不再重复截图。
 

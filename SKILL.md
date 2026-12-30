@@ -123,6 +123,7 @@ python scripts/auto_thanks.py --fast --fast-tap-delay 0.55
   有 `ANOMALY` 或心跳停在同一步超过 2 分钟 → 停任务、截图诊断、修复后从 state 断点续跑
 - 提速默认值：tap_delay 0.52 / after_tap_wait 0.5 / open_wait 1.8 / scroll_delay 0.45(+等静止) / back_wait 1.2，
   校验截图复用不再重复截屏，实测约快 20~30%
+- 掉线保护：连续 --max-shot-fails(12) 次截图失败 → 写 debug/disconnected.flag、退出码 3 干净退出（曾整夜空转并在 Windows 权限异常下崩）；Device.run 捕获 OSError
 - 巡检：每 2 分钟看 `scripts/debug/heartbeat.txt` + `scripts/debug/live.jpg`（脚本每 --heartbeat 120s 自动刷新）
   和日志里的 `ANOMALY`；发现卡住/跑偏立即停任务、看图、人工恢复后从 state 断点续跑
 

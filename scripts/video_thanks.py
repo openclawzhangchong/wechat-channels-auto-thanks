@@ -103,7 +103,8 @@ class Device:
                 [self.adb_path, "-s", self.serial, *args],
                 capture_output=True, timeout=timeout,
             ).stdout
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, OSError):
+            # OSError 含 WinError 5 权限被拒绝（Windows 锁屏/休眠后 adb 被拦）、文件被占用等
             return b""
 
     def reconnect(self):
@@ -450,6 +451,7 @@ class Runner:
         self.last_stage = ""
         self.overlays = 0
         self.skip_fps = []      # 本次运行里失败的视频，避免同一次运行反复重试
+        self.shot_fails = 0     # 连续截图失败次数（手机掉线/被拔/休眠）
 
     # ---- 基础 ----
     def log(self, msg):
@@ -485,10 +487,21 @@ class Runner:
                     self.log("  screen off -> waking")
                     self.dev.wake()
                 im = self.dev.screenshot()
+                self.shot_fails = 0
                 self.heartbeat(im)
                 return im
             except RuntimeError as e:
-                self.log(f"  screenshot failed: {e}; reconnect & retry in 3s")
+                self.shot_fails += 1
+                self.log(f"  screenshot failed ({self.shot_fails}/{self.args.max_shot_fails}): {e}; reconnect & retry in 3s")
+                if self.shot_fails >= self.args.max_shot_fails:
+                    # 连续几分钟截图失败 = 手机被拔/没电/休眠太久：保存现场并干净退出，留给人工接回后续跑
+                    try:
+                        with open(os.path.join(self.debug_dir, "disconnected.flag"), "w", encoding="utf-8") as f:
+                            f.write(f"{time.strftime('%F %T')} phone disconnected; stop after {self.shot_fails} shot failures\n")
+                    except Exception:
+                        pass
+                    log("=== PHONE DISCONNECTED: 连续截图失败，退出（接回手机后直接重跑即可从断点继续） ===", self.log_path)
+                    raise SystemExit(3)
                 self.dev.reconnect()
                 time.sleep(3.0)
         raise SystemExit(0)
@@ -966,6 +979,7 @@ def main():
     ap.add_argument("--scroll-delay", type=float, default=0.45, help="滑动后首张截图前等待秒（随后还会等画面静止）")
     ap.add_argument("--back-wait", type=float, default=1.2, help="返回后等待秒")
     ap.add_argument("--heartbeat", type=float, default=120.0, help="每 N 秒存一张现场图 debug/live.jpg（0=关）")
+    ap.add_argument("--max-shot-fails", type=int, default=12, help="连续截图失败多少次后判定掉线退出（每次约10s，默认约2分钟）")
     ap.add_argument("--stop-on-anomaly", action="store_true", help="遇到异常立即停下交给人工/视觉修复")
     ap.add_argument("--selftest", action="store_true", help="离线自检：多规格胶囊按钮自适应识别")
     args = ap.parse_args()
